@@ -9,7 +9,7 @@ final class Drive {
     /// One download per item at a time (they share its partial file).
     let downloads = KeyedLock()
     private let lock = NSLock()
-    private var lastFullRefresh = Date.distantPast
+    private let fullRefresh = SingleRun(minInterval: Drive.minRefreshInterval)
     /// Writes through the extension in progress, and a counter bumped at the start and end of each. A listing is
     /// only applied when no write overlapped it: a listing taken before a rename or during a save would otherwise
     /// delete the item macOS just changed.
@@ -72,25 +72,29 @@ final class Drive {
         return []
     }
 
-    /// Compares every folder macOS has seen with the Box (parents first, so a vanished folder takes its subtree
-    /// along before its children are listed). Skipped when the last full refresh is recent, unless `force`.
-    func refreshAll(force: Bool = false) async throws {
-        guard claimRefresh(force: force) else { return }
-        let folders = index.listedFolders()
-            .compactMap { id in index.path(of: id).map { (id, $0.raw.split(separator: "/").count) } }
-            .sorted { $0.1 < $1.1 }
-        for (id, _) in folders where index.item(id) != nil && !index.isInTrash(id) {
-            do { try await refresh(folder: id) }
-            catch where BoxErrors.kind(error) == .notFound || (error as NSError).code == NSFileProviderError.noSuchItem.rawValue { continue }
+    /// Starts comparing every folder macOS has seen with the Box (parents first, so a vanished folder takes its
+    /// subtree along before its children are listed), unless a refresh runs or ended recently. Does not wait for it:
+    /// changes are signalled to the system when it ends. `failed` gets the error that stopped it.
+    func startRefreshAll(failed: @escaping @Sendable (Error) -> Void) {
+        fullRefresh.start { [self] in
+            let start = Date()
+            var listed = 0, changed = false
+            do {
+                let folders = index.listedFolders()
+                    .compactMap { id in index.path(of: id).map { (id, $0.raw.split(separator: "/").count) } }
+                    .sorted { $0.1 < $1.1 }
+                for (id, _) in folders where index.item(id) != nil && !index.isInTrash(id) {
+                    do { if !(try await refresh(folder: id)).isEmpty { changed = true } }
+                    catch where BoxErrors.kind(error) == .notFound || (error as NSError).code == NSFileProviderError.noSuchItem.rawValue { continue }
+                    listed += 1
+                }
+                SharedStatus.update { $0.lastRefresh = Date(); $0.currentError = nil }
+            } catch {
+                failed(error)
+            }
+            listingLog.notice("full refresh: \(listed) folders in \(Date().timeIntervalSince(start), format: .fixed(precision: 1)) s, changes: \(changed)")
+            if changed { signalChanges() }
         }
-        SharedStatus.update { $0.lastRefresh = Date(); $0.currentError = nil }
-    }
-
-    private func claimRefresh(force: Bool) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        guard force || Date().timeIntervalSince(lastFullRefresh) >= Self.minRefreshInterval else { return false }
-        lastFullRefresh = Date()
-        return true
     }
 
     /// Records an error for the menu bar, once per message and path among the recent ones.
