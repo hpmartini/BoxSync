@@ -43,8 +43,12 @@ public actor BoxSession {
     }
 
     /// Connects with the shared settings, the shared Keychain password and the pinned host key.
-    public static func shared() -> BoxSession {
+    /// Nothing connects before the app moved the old login-keychain items over (`migrated`): a missing pin could just
+    /// mean it still sits there, and pinning anew would trust whoever answers. Checked in `load`, so it is retried on
+    /// every call instead of being remembered like a rejected login.
+    public static func shared(migrated: @escaping @Sendable () -> Bool = { Keychain.legacyMigrated }) -> BoxSession {
         BoxSession(load: {
+            guard migrated() else { throw NotConfigured(migrationPending) }
             guard let c = SharedSettings.load(), c.isComplete else { throw NotConfigured("BoxSync ist noch nicht eingerichtet (Einstellungen).") }
             guard let pw = Keychain.password(for: c), !pw.isEmpty else { throw NotConfigured("Kein Passwort gespeichert (Einstellungen).") }
             return Credentials(config: c, password: pw)
@@ -53,6 +57,8 @@ public actor BoxSession {
                                                    password: cr.password, hostKeys: KeychainHostKeys())
         })
     }
+
+    static let migrationPending = "Schlüsselbund-Einträge der alten BoxSync-Version noch nicht übernommen: BoxSync-App neu starten und den Zugriff auf den Schlüsselbund erlauben."
 
     /// Runs `op` on the connection. A connection found dead afterwards is dropped (the next call reconnects); with
     /// `idempotent` (reads only) `op` then runs once more on a new connection. Writes are never repeated: a write
