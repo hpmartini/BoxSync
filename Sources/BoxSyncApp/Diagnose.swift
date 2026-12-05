@@ -2,7 +2,8 @@ import Foundation
 import BoxSyncCore
 
 /// `BoxSync --check [--out FILE]`: connects with the saved settings, lists the Box's main folder, prints a short report
-/// and writes it to FILE (default `~/Library/Logs/BoxSync/check.txt`). Nothing is changed on the Box or the drive.
+/// and writes it to FILE (default `~/Library/Logs/BoxSync/check.txt`). Nothing is changed on the Box or the drive
+/// (like every app start, it first moves old login-keychain items over: `Keychain.migrateLegacyItems`).
 /// Exit code: 0 connection fine, 1 an error, 2 the report could not be written.
 enum Diagnose {
     struct Options { var out: URL }
