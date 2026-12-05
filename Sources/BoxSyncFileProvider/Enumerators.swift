@@ -58,8 +58,8 @@ final class TrashEnumerator: NSObject, NSFileProviderEnumerator {
     }
 }
 
-/// Changes made on the Box by others: every folder macOS has seen is listed again and the differences are
-/// reported from the index's change log.
+/// Changes made on the Box by others: every folder macOS has seen is listed again in the background and the
+/// differences are reported from the index's change log.
 final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
     private let drive: Drive
     private let ext: FileProviderExtension
@@ -78,11 +78,9 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
             guard let since = anchorValue(anchor) else {
                 observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired)); return
             }
-            do {
-                try await drive.refreshAll()
-            } catch {
-                observer.finishEnumeratingWithError(ext.report(error, path: nil)); return
-            }
+            // The refresh runs on its own and signals when it found changes; awaiting it here ran into the system's
+            // 30 s timeout and left one refresh behind per call (see `SingleRun`).
+            drive.startRefreshAll { [ext] in _ = ext.report($0, path: nil) }
             do {
                 let (ids, next) = try drive.index.changes(since: since)
                 var updated: [NSFileProviderItem] = []
