@@ -68,7 +68,15 @@ public final class SFTPRemoteFileSystem: RemoteFileSystem, @unchecked Sendable {
     }
 
     public func list(_ dir: RelativePath) async throws -> [RelativePath: FileMeta] {
+        let queued = Date()
         let listing: [SFTPMessage.Name] = try await listLock.locked {
+            let started = Date()
+            defer {
+                let wait = started.timeIntervalSince(queued), took = Date().timeIntervalSince(started)
+                if wait + took > 2 {
+                    listingLog.notice("slow listing \(dir.raw): waited \(wait, format: .fixed(precision: 1)) s, listed in \(took, format: .fixed(precision: 1)) s")
+                }
+            }
             do {
                 if self.lister?.isActive != true || self.listedOnLister >= Self.listsPerChannel {
                     try? await self.lister?.close()
