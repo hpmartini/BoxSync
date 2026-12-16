@@ -51,7 +51,8 @@ public enum Keychain {
     }
 
     // Pinned SSH host keys (public data, stored next to the password).
-    private static func hostKeyAccount(_ host: String, _ port: Int) -> String { "hostkey:\(host):\(port)" }
+    static let hostKeyPrefix = "hostkey:"
+    private static func hostKeyAccount(_ host: String, _ port: Int) -> String { "\(hostKeyPrefix)\(host):\(port)" }
 
     /// nil only when no pin exists; any other failure (denied, locked) throws so it can never pass as a first connect.
     static func hostKey(host: String, port: Int) throws -> String? {
@@ -71,6 +72,98 @@ public enum Keychain {
         add[kSecValueData as String] = Data(key.utf8)
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
         return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+    }
+}
+
+// MARK: Items of the builds before the File Provider drive
+
+/// The items of one keychain under `Keychain.service`, by account.
+protocol KeychainItems {
+    func accounts() throws -> [String]
+    func read(_ account: String) throws -> Data?
+    func add(_ data: Data, account: String) throws
+    func delete(_ account: String) throws
+}
+
+/// `legacy`: the login keychain the builds before the File Provider drive used (same service and accounts, no access
+/// group; only the unsandboxed app is on those items' access lists). Otherwise the shared data protection keychain.
+struct SecKeychainItems: KeychainItems {
+    let legacy: Bool
+
+    private func query(_ account: String? = nil) -> [String: Any] {
+        var q: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                kSecAttrService as String: Keychain.service,
+                                kSecUseDataProtectionKeychain as String: !legacy]
+        if !legacy { q[kSecAttrAccessGroup as String] = AppGroup.keychainGroup }
+        if let account { q[kSecAttrAccount as String] = account }
+        return q
+    }
+
+    func accounts() throws -> [String] {
+        var q = query()
+        q[kSecMatchLimit as String] = kSecMatchLimitAll
+        q[kSecReturnAttributes as String] = true
+        var out: AnyObject?
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess, let rows = out as? [[String: Any]] else { throw KeychainError(status: status) }
+        return rows.compactMap { $0[kSecAttrAccount as String] as? String }
+    }
+
+    func read(_ account: String) throws -> Data? {
+        var q = query(account)
+        q[kSecReturnData as String] = true
+        var out: AnyObject?
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let d = out as? Data else { throw KeychainError(status: status) }
+        return d
+    }
+
+    func add(_ data: Data, account: String) throws {
+        var add = query(account)
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        let status = SecItemAdd(add as CFDictionary, nil)
+        guard status == errSecSuccess else { throw KeychainError(status: status) }
+    }
+
+    func delete(_ account: String) throws {
+        let status = SecItemDelete(query(account) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw KeychainError(status: status) }
+    }
+}
+
+extension Keychain {
+    static let legacyMigratedKey = "keychainMigrated.v1"
+
+    /// True once the app moved the old login-keychain items over (or found none); see `BoxSession.shared`.
+    public static var legacyMigrated: Bool { AppGroup.defaults.bool(forKey: legacyMigratedKey) }
+
+    /// Copies the password and host key items of the builds before the File Provider drive into the shared keychain,
+    /// and deletes each old item only once its copy is stored. Run by the app (the extension cannot read the old
+    /// items) before anything connects. Throws when an old item could not be read or copied; nothing connects then
+    /// and the next app start tries again.
+    public static func migrateLegacyItems() throws {
+        try migrate(from: SecKeychainItems(legacy: true), to: SecKeychainItems(legacy: false))
+        AppGroup.defaults.set(true, forKey: legacyMigratedKey)
+    }
+
+    static func migrate(from old: KeychainItems, to new: KeychainItems) throws {
+        for account in try old.accounts() {
+            guard let data = try old.read(account) else { continue }
+            if let current = try new.read(account) {
+                // A password typed since the upgrade is newer and stays. A host key pinned since the upgrade is exactly
+                // the blind first-use pin this migration exists to prevent: the old, long-trusted pin replaces it.
+                if current != data && account.hasPrefix(hostKeyPrefix) {
+                    try new.delete(account)
+                    try new.add(data, account: account)
+                }
+            } else {
+                try new.add(data, account: account)
+            }
+            try? old.delete(account)   // the copy is stored; a leftover old item is removed on the next start
+        }
     }
 }
 
